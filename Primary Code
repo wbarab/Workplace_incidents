@@ -1,0 +1,412 @@
+import argparse
+import csv
+import os
+import re
+import smtplib
+import time
+from datetime import datetime, timedelta, timezone
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from pathlib import Path
+
+import feedparser
+from bs4 import BeautifulSoup
+
+# ---------------------------------------------------------------------------
+# CONFIG  — edit these or use a config.env file
+# ---------------------------------------------------------------------------
+
+GMAIL_SENDER   = os.environ.get("GMAIL_SENDER",   "your_email@gmail.com")
+GMAIL_PASSWORD = os.environ.get("GMAIL_PASSWORD", "your_app_password_here")
+EMAIL_RECIPIENT = os.environ.get("EMAIL_RECIPIENT", "recipient@example.com")
+
+# ---------------------------------------------------------------------------
+# KEYWORDS
+# ---------------------------------------------------------------------------
+
+DEATH_KEYWORDS = [
+    "worker killed", "worker died", "worker dead", "worker fatality",
+    "worker perished", "employee killed", "employee died", "employee fatality",
+    "workplace death", "workplace fatality", "work related death",
+    "fatal workplace", "died on the job", "killed on the job",
+    "on the job fatality", "work accident death",
+    "construction worker killed", "construction worker died", "construction fatality",
+    "roofer killed", "electrician killed", "scaffold collapse death",
+    "trench collapse death", "crane collapse death",
+    "fell from roof", "fell from scaffold", "fell from ladder death",
+    "factory worker killed", "factory worker died", "warehouse worker killed",
+    "warehouse worker died", "caught in machinery death", "industrial fatality",
+    "mill worker killed",
+    "farm worker killed", "farm worker died", "farmworker fatality",
+    "agricultural worker death", "tractor accident death",
+    "nurse killed at work", "healthcare worker killed", "hospital worker killed",
+    "truck driver killed", "delivery driver killed", "bus driver killed",
+    "rideshare driver killed", "gig worker killed",
+    "retail worker killed", "store employee killed", "restaurant worker killed",
+    "hotel worker killed", "security guard killed at work",
+    "workplace shooting death", "shot at work", "stabbed at work fatal",
+    "workplace homicide", "killed by coworker", "killed by customer",
+    "chemical exposure death worker", "carbon monoxide death worker",
+    "heat death worker", "heat stroke death worker",
+]
+
+INJURY_KEYWORDS = [
+    "worker injured", "employee injured", "worker hurt", "employee hurt",
+    "workplace injury", "work injury", "injured on the job", "hurt on the job",
+    "workplace accident", "work accident", "occupational injury",
+    "worker hospitalized", "worker hospitalised", "worker airlifted",
+    "OSHA citation", "OSHA fine", "OSHA violation", "OSHA penalty",
+    "OSHA investigation", "OSHA settlement",
+    "construction worker injured", "construction worker hurt",
+    "scaffold collapse injury", "trench collapse injury", "crane accident injury",
+    "fell from roof injury", "fell from ladder injury",
+    "struck by falling object worker",
+    "factory worker injured", "warehouse worker injured",
+    "forklift accident", "explosion injures workers", "fire injures workers",
+    "plant explosion workers", "caught in machinery injury",
+    "farm worker injured", "farmworker injured", "pesticide exposure worker",
+    "nurse attacked", "healthcare worker attacked", "hospital worker injured",
+    "healthcare worker assaulted",
+    "truck driver injured", "delivery driver injured",
+    "retail worker injured", "restaurant worker injured",
+    "customer attacks employee", "customer assaults worker",
+    "workplace shooting injury", "shot at work injured", "stabbed at work",
+    "workplace violence injury", "attacked at work",
+    "chemical exposure worker injury", "carbon monoxide worker",
+    "heat exhaustion worker", "heat stroke worker", "toxic exposure employee",
+]
+
+ALL_DEATH_KW  = [k.lower() for k in DEATH_KEYWORDS]
+ALL_INJURY_KW = [k.lower() for k in INJURY_KEYWORDS]
+
+# ---------------------------------------------------------------------------
+# RSS FEEDS — national + all 50 US states via Google News
+# ---------------------------------------------------------------------------
+
+# National topic feeds
+NATIONAL_FEEDS = [
+    ("Worker Deaths — National",    "worker+killed+OR+worker+died+USA"),
+    ("Worker Injuries — National",  "worker+injured+OR+workplace+accident+USA"),
+    ("Workplace Fatalities",        "workplace+fatality+OR+workplace+death+USA"),
+    ("OSHA Actions",                "OSHA+citation+OR+OSHA+fine+OR+OSHA+violation"),
+    ("Construction Accidents",      "construction+accident+worker+USA"),
+    ("Factory & Warehouse",         "factory+accident+OR+warehouse+accident+worker"),
+    ("Farm Worker Incidents",       "farm+worker+accident+OR+farmworker+injury+USA"),
+    ("Workplace Violence",          "workplace+shooting+OR+workplace+violence+worker"),
+    ("Transport Workers",           "delivery+driver+injured+OR+truck+driver+killed+USA"),
+    ("Healthcare Workers",          "healthcare+worker+attacked+OR+nurse+injured+work"),
+    ("Heat & Exposure",             "heat+stroke+worker+OR+heat+death+employee+USA"),
+    ("Explosions & Fires",          "explosion+injures+workers+OR+fire+kills+worker"),
+]
+
+# All 50 US states
+US_STATES = [
+    "Alabama", "Alaska", "Arizona", "Arkansas", "California",
+    "Colorado", "Connecticut", "Delaware", "Florida", "Georgia",
+    "Hawaii", "Idaho", "Illinois", "Indiana", "Iowa",
+    "Kansas", "Kentucky", "Louisiana", "Maine", "Maryland",
+    "Massachusetts", "Michigan", "Minnesota", "Mississippi", "Missouri",
+    "Montana", "Nebraska", "Nevada", "New+Hampshire", "New+Jersey",
+    "New+Mexico", "New+York", "North+Carolina", "North+Dakota", "Ohio",
+    "Oklahoma", "Oregon", "Pennsylvania", "Rhode+Island", "South+Carolina",
+    "South+Dakota", "Tennessee", "Texas", "Utah", "Vermont",
+    "Virginia", "Washington", "West+Virginia", "Wisconsin", "Wyoming",
+]
+
+def build_feeds() -> list[tuple[str, str]]:
+    """Return list of (label, rss_url) tuples."""
+    feeds = []
+    base = "https://news.google.com/rss/search?hl=en-US&gl=US&ceid=US:en&q="
+
+    for label, query in NATIONAL_FEEDS:
+        feeds.append((label, base + query))
+
+    # State-level: worker killed/injured + state name
+    for state in US_STATES:
+        label = f"Local — {state.replace('+', ' ')}"
+        query = f"worker+killed+OR+worker+injured+OR+workplace+accident+{state}"
+        feeds.append((label, base + query))
+
+    return feeds
+
+# ---------------------------------------------------------------------------
+# HELPERS
+# ---------------------------------------------------------------------------
+
+def normalize(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip().lower()
+
+def classify(title: str, summary: str) -> str | None:
+    combined = normalize(title + " " + summary)
+    for kw in ALL_DEATH_KW:
+        if kw in combined:
+            return "DEATH"
+    for kw in ALL_INJURY_KW:
+        if kw in combined:
+            return "INJURY"
+    return None
+
+def is_us_related(title: str, summary: str) -> bool:
+    combined = normalize(title + " " + summary)
+    foreign = [
+        "united kingdom", " uk ", "britain", "england", "scotland",
+        "india", "china", "australia", "canada", "mexico", "brazil",
+        "south africa", "nigeria", "pakistan", "bangladesh",
+        "indonesia", "vietnam", "philippines", "germany", "france",
+        "kenya", "cameroon", "ghana",
+    ]
+    for f in foreign:
+        if f in combined:
+            return False
+    return True
+
+def parse_date(entry) -> datetime | None:
+    for attr in ("published_parsed", "updated_parsed"):
+        val = getattr(entry, attr, None)
+        if val:
+            try:
+                return datetime(*val[:6], tzinfo=timezone.utc)
+            except Exception:
+                pass
+    return None
+
+# ---------------------------------------------------------------------------
+# SCRAPER
+# ---------------------------------------------------------------------------
+
+def scrape(lookback_days: int = 7) -> list[dict]:
+    cutoff = datetime.now(tz=timezone.utc) - timedelta(days=lookback_days)
+    results: list[dict] = []
+    seen_urls: set[str] = set()
+    feeds = build_feeds()
+
+    print(f"\n🔍  Scanning {len(feeds)} feeds ({len(US_STATES)} states + national)  |  Lookback: {lookback_days}d\n")
+
+    for label, feed_url in feeds:
+        try:
+            feed = feedparser.parse(feed_url)
+            matched = 0
+
+            for entry in feed.entries:
+                pub_date = parse_date(entry)
+                if pub_date and pub_date < cutoff:
+                    continue
+
+                title   = entry.get("title", "")
+                summary = BeautifulSoup(entry.get("summary", ""), "html.parser").get_text()
+                url     = entry.get("link", "")
+
+                if not url or url in seen_urls:
+                    continue
+                if not is_us_related(title, summary):
+                    continue
+
+                category = classify(title, summary)
+                if not category:
+                    continue
+
+                seen_urls.add(url)
+                matched += 1
+                results.append({
+                    "category": category,
+                    "title":    title.strip(),
+                    "date":     pub_date.strftime("%Y-%m-%d") if pub_date else "Unknown",
+                    "source":   label,
+                    "url":      url,
+                    "summary":  summary[:250].strip(),
+                })
+
+            if matched:
+                print(f"  ✅  {label:<55} → {matched} match(es)")
+            time.sleep(0.3)
+
+        except Exception as exc:
+            print(f"  ❌  {label:<55} → {exc}")
+
+    print(f"\n  Found {len(results)} total incidents.\n")
+    return results
+
+# ---------------------------------------------------------------------------
+# HTML EMAIL BUILDER
+# ---------------------------------------------------------------------------
+
+def build_html_email(results: list[dict], lookback_days: int) -> str:
+    deaths   = [r for r in results if r["category"] == "DEATH"]
+    injuries = [r for r in results if r["category"] == "INJURY"]
+    date_str = datetime.now().strftime("%B %d, %Y")
+    period   = f"Last {lookback_days} day{'s' if lookback_days > 1 else ''}"
+
+    def incident_rows(items: list[dict]) -> str:
+        if not items:
+            return "<p style='color:#888;font-style:italic;'>No incidents found in this period.</p>"
+        rows = ""
+        for r in items:
+            source_clean = r["source"].replace("Local — ", "📍 ").replace(" — National", "")
+            rows += f"""
+            <div style="border-left:4px solid #ddd;padding:10px 16px;margin-bottom:14px;background:#fafafa;border-radius:0 6px 6px 0;">
+              <a href="{r['url']}" style="font-size:15px;font-weight:600;color:#1a1a1a;text-decoration:none;line-height:1.4;">{r['title']}</a>
+              <div style="margin-top:5px;font-size:12px;color:#666;">
+                {source_clean} &nbsp;·&nbsp; {r['date']}
+              </div>
+              {"<div style='margin-top:6px;font-size:13px;color:#444;line-height:1.5;'>" + r['summary'][:200] + "...</div>" if r['summary'] else ""}
+            </div>"""
+        return rows
+
+    return f"""
+<!DOCTYPE html>
+<html>
+<head><meta charset="UTF-8"></head>
+<body style="margin:0;padding:0;background:#f0f0f0;font-family:Arial,sans-serif;">
+  <table width="100%" bgcolor="#f0f0f0" cellpadding="0" cellspacing="0">
+    <tr><td align="center" style="padding:30px 10px;">
+
+      <table width="640" bgcolor="#ffffff" cellpadding="0" cellspacing="0"
+             style="border-radius:10px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,0.1);">
+
+        <!-- HEADER -->
+        <tr>
+          <td style="background:#1c2b3a;padding:28px 32px;">
+            <div style="font-size:11px;color:#8aa4bb;text-transform:uppercase;letter-spacing:2px;margin-bottom:6px;">
+              US Workplace Incident Monitor
+            </div>
+            <div style="font-size:24px;font-weight:700;color:#ffffff;">{date_str}</div>
+            <div style="font-size:13px;color:#8aa4bb;margin-top:4px;">{period} · All industries · All 50 states</div>
+          </td>
+        </tr>
+
+        <!-- SUMMARY BAR -->
+        <tr>
+          <td style="background:#f7f9fb;padding:16px 32px;border-bottom:1px solid #e8eaed;">
+            <table width="100%" cellpadding="0" cellspacing="0">
+              <tr>
+                <td align="center" style="padding:8px;">
+                  <div style="font-size:28px;font-weight:700;color:#c0392b;">{len(deaths)}</div>
+                  <div style="font-size:11px;text-transform:uppercase;color:#888;letter-spacing:1px;">Deaths</div>
+                </td>
+                <td align="center" style="padding:8px;border-left:1px solid #ddd;border-right:1px solid #ddd;">
+                  <div style="font-size:28px;font-weight:700;color:#e67e22;">{len(injuries)}</div>
+                  <div style="font-size:11px;text-transform:uppercase;color:#888;letter-spacing:1px;">Injuries</div>
+                </td>
+                <td align="center" style="padding:8px;">
+                  <div style="font-size:28px;font-weight:700;color:#2c3e50;">{len(results)}</div>
+                  <div style="font-size:11px;text-transform:uppercase;color:#888;letter-spacing:1px;">Total</div>
+                </td>
+              </tr>
+            </table>
+          </td>
+        </tr>
+
+        <!-- DEATHS SECTION -->
+        <tr>
+          <td style="padding:24px 32px 8px 32px;">
+            <div style="font-size:16px;font-weight:700;color:#c0392b;margin-bottom:16px;padding-bottom:8px;border-bottom:2px solid #c0392b;">
+              ⚠️ DEATHS &nbsp;<span style="font-size:13px;font-weight:400;color:#888;">({len(deaths)} reported)</span>
+            </div>
+            {incident_rows(deaths)}
+          </td>
+        </tr>
+
+        <!-- INJURIES SECTION -->
+        <tr>
+          <td style="padding:16px 32px 24px 32px;">
+            <div style="font-size:16px;font-weight:700;color:#e67e22;margin-bottom:16px;padding-bottom:8px;border-bottom:2px solid #e67e22;">
+              🩹 INJURIES &nbsp;<span style="font-size:13px;font-weight:400;color:#888;">({len(injuries)} reported)</span>
+            </div>
+            {incident_rows(injuries)}
+          </td>
+        </tr>
+
+        <!-- FOOTER -->
+        <tr>
+          <td style="background:#f7f9fb;padding:16px 32px;border-top:1px solid #e8eaed;text-align:center;">
+            <div style="font-size:11px;color:#aaa;">
+              Generated {datetime.now().strftime("%B %d, %Y at %H:%M")} · Sources: Google News RSS (national + all 50 states)
+            </div>
+          </td>
+        </tr>
+
+      </table>
+    </td></tr>
+  </table>
+</body>
+</html>"""
+
+# ---------------------------------------------------------------------------
+# EMAIL SENDER
+# ---------------------------------------------------------------------------
+
+def send_email(html: str, results: list[dict], sender: str, password: str, recipient: str) -> None:
+    deaths   = len([r for r in results if r["category"] == "DEATH"])
+    injuries = len([r for r in results if r["category"] == "INJURY"])
+    date_str = datetime.now().strftime("%b %d, %Y")
+    subject  = f"US Workplace Incidents — {date_str} | {deaths} Deaths · {injuries} Injuries"
+
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = subject
+    msg["From"]    = sender
+    msg["To"]      = recipient
+
+    # Plain text fallback
+    plain = f"US Workplace Incident Report — {date_str}\n"
+    plain += f"Deaths: {deaths}  |  Injuries: {injuries}  |  Total: {len(results)}\n\n"
+    for r in results:
+        plain += f"[{r['category']}] {r['title']}\n{r['url']}\n\n"
+
+    msg.attach(MIMEText(plain, "plain"))
+    msg.attach(MIMEText(html,  "html"))
+
+    print(f"📧  Sending email to {recipient} ...")
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
+        server.login(sender, password)
+        server.sendmail(sender, recipient, msg.as_string())
+    print("✅  Email sent successfully.")
+
+# ---------------------------------------------------------------------------
+# CSV SAVE
+# ---------------------------------------------------------------------------
+
+def save_csv(results: list[dict], prefix: str = "incident_report") -> None:
+    filename = f"{prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+    with open(filename, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=["category","date","title","source","url","summary"])
+        writer.writeheader()
+        writer.writerows(results)
+    print(f"💾  CSV saved → {filename}")
+
+# ---------------------------------------------------------------------------
+# MAIN
+# ---------------------------------------------------------------------------
+
+def main():
+    parser = argparse.ArgumentParser(description="US Workplace Incident Scraper + Email Digest")
+    parser.add_argument("--days",      type=int,  default=7,                    help="Look-back window in days (default: 7)")
+    parser.add_argument("--output",    type=str,  default="incident_report",    help="CSV filename prefix")
+    parser.add_argument("--preview",   action="store_true",                     help="Print report only, do not send email")
+    parser.add_argument("--save-csv",  action="store_true",                     help="Also save results to CSV")
+    parser.add_argument("--sender",    type=str,  default=GMAIL_SENDER,         help="Gmail sender address")
+    parser.add_argument("--password",  type=str,  default=GMAIL_PASSWORD,       help="Gmail App Password")
+    parser.add_argument("--recipient", type=str,  default=EMAIL_RECIPIENT,      help="Recipient email address")
+    args = parser.parse_args()
+
+    results = scrape(lookback_days=args.days)
+
+    if not results:
+        print("No matching US workplace incidents found. Try --days 7 to widen the search.")
+        return
+
+    if args.save_csv:
+        save_csv(results, prefix=args.output)
+
+    html = build_html_email(results, args.days)
+
+    if args.preview:
+        # Save HTML preview locally instead of emailing
+        preview_file = "email_preview.html"
+        with open(preview_file, "w", encoding="utf-8") as f:
+            f.write(html)
+        print(f"👁️   Preview saved → {preview_file}  (open in browser)")
+    else:
+        send_email(html, results, args.sender, args.password, args.recipient)
+
+if __name__ == "__main__":
+    main()
